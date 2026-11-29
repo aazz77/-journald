@@ -1,11 +1,11 @@
 [package]
-name = "minijournal"
+name = "systemd-journal"
 version = "0.2.0"
 edition = "2021"
 description = "A minimal, drop-in-style systemd-journald replacement in pure Rust"
 
 [lib]
-name = "minijournal"
+name = "systemd-journal"
 path = "src/lib.rs"
 
 [[bin]]
