@@ -28,6 +28,28 @@ struct Options {
 impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut rest = args.to_vec();
+        // journalctl 兼容参数：fail2ban 等工具常把 -q / --no-pager / -b 一起传进来。
+        // 这些对本地查询没有实际意义，直接吞掉，避免被当成字段匹配条件而报错。
+        {
+            let mut i = 0;
+            while i < rest.len() {
+                let a = rest[i].clone();
+                match a.as_str() {
+                    "-q" | "--quiet" | "--no-pager" | "-a" | "--all"
+                    | "--no-hostname" | "-l" | "--user" | "-D" | "--dmesg" => {
+                        rest.remove(i);
+                    }
+                    "-b" | "--boot" => {
+                        rest.remove(i);
+                        // -b / -b 0 / -b -1：只在下一个参数确实像序号时吞掉
+                        if i < rest.len() && is_boot_arg(&rest[i]) {
+                            rest.remove(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
         let mut opts = Options {
             dir: default_dir(),
             lines: None,
@@ -72,8 +94,9 @@ impl Options {
         }
         if let Some(v) = take_value(&mut rest, "-o", "--output") {
             match v.as_str() {
-                "short" => {}
-                "json" => opts.json = true,
+                "short" | "short-iso" | "short-precise" | "short-monotonic"
+                | "short-unix" | "cat" => {}
+                "json" | "json-pretty" | "json-sse" | "json-seq" => opts.json = true,
                 "verbose" => opts.verbose = true,
                 other => return Err(format!("未知输出格式: {}", other)),
             }
@@ -133,6 +156,11 @@ impl Options {
         }
         true
     }
+}
+
+fn is_boot_arg(s: &str) -> bool {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn take_value(rest: &mut Vec<String>, short: &str, long: &str) -> Option<String> {
@@ -292,6 +320,15 @@ mod tests {
         assert_eq!(o.lines, Some(5));
         assert_eq!(o.matches.len(), 1);
         assert!(o.matches[0].2);
+    }
+
+    #[test]
+    fn journalctl_compat_flags() {
+        let o = opts(&["-q", "--no-pager", "-b", "-1", "-o", "short-iso", "-n", "5"]);
+        assert_eq!(o.lines, Some(5));
+        assert!(o.matches.is_empty());
+        let o2 = opts(&["-q", "-n", "3", "MESSAGE~ok"]);
+        assert_eq!(o2.matches.len(), 1);
     }
 
     #[test]

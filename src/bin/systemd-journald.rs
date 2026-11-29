@@ -132,6 +132,7 @@ mod daemon {
 
     static RELOAD: AtomicBool = AtomicBool::new(false);
     static STOP: AtomicBool = AtomicBool::new(false);
+    static NO_CRED_WARNED: AtomicBool = AtomicBool::new(false);
 
     extern "C" fn reload_handler(_: i32) {
         RELOAD.store(true, Ordering::SeqCst);
@@ -331,9 +332,9 @@ mod daemon {
     }
 
     fn recv_with_fds(fd: RawFd, buf: &mut [u8], max_fds: usize) -> io::Result<Received> {
+        // 控制缓冲区要同时容纳 SCM_CREDENTIALS 与 SCM_RIGHTS，留足余量避免 MSG_CTRUNC。
         let align = std::mem::align_of::<Cmsghdr>();
-        let cmsg_size = std::mem::size_of::<Cmsghdr>() + max_fds * std::mem::size_of::<RawFd>();
-        let mut control = vec![0u8; align_up(cmsg_size, align) * 2];
+        let mut control = vec![0u8; 1024];
         let mut iov = Iovec {
             iov_base: buf.as_mut_ptr() as *mut c_void,
             iov_len: buf.len(),
@@ -371,7 +372,7 @@ mod daemon {
                         1 => {
                             let count =
                                 (cmsg_len - header_size) / std::mem::size_of::<RawFd>();
-                            for i in 0..count {
+                            for i in 0..count.min(max_fds) {
                                 fds.push(*(data_ptr as *const RawFd).add(i));
                             }
                         }
@@ -564,7 +565,12 @@ mod daemon {
                     for fd in received.fds {
                         drop(unsafe { File::from_raw_fd(fd) });
                     }
-                    let cred = received.cred.unwrap_or_default();
+                    let cred = received.cred.unwrap_or_else(|| {
+                        if !NO_CRED_WARNED.swap(true, Ordering::SeqCst) {
+                            diag(&format!("{} 首条消息未携带 SCM_CREDENTIALS，发送者 PID 记为 0", transport));
+                        }
+                        Cred::default()
+                    });
                     let text = String::from_utf8_lossy(&received.data);
                     for line in text.lines() {
                         if let Some(msg) = protocol::parse_syslog(line) {
