@@ -1,0 +1,21 @@
+[package]
+name = "minijournal"
+version = "0.2.0"
+edition = "2021"
+description = "A minimal, drop-in-style systemd-journald replacement in pure Rust"
+
+[lib]
+name = "minijournal"
+path = "src/lib.rs"
+
+[[bin]]
+name = "minijournald"
+path = "src/bin/minijournald.rs"
+
+[[bin]]
+name = "minijournalctl"
+path = "src/bin/minijournalctl.rs"
+
+[profile.release]
+opt-level = 2
+strip = true
