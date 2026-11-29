@@ -1,8 +1,6 @@
-//! minijournalctl —— 读取 minijournald 写入的 journal 文件。
-
-use minijournal::journal::{self, Entry};
-use minijournal::protocol;
-use minijournal::util;
+use journal::journal::{self, Entry};
+use journal::protocol;
+use journal::util;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
