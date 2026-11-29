@@ -15,6 +15,10 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 fn main() {
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        println!("minijournal drop-in systemd-journald 0.2.0");
+        return;
+    }
     daemon::run();
 }
 
@@ -27,7 +31,7 @@ mod daemon {
     use std::env;
     use std::ffi::c_void;
     use std::fs::{self, File, OpenOptions};
-    use std::io::{self, BufRead, BufReader, Read};
+    use std::io::{self, BufRead, BufReader, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, RawFd};
     use std::os::unix::fs::{symlink, FileTypeExt, PermissionsExt};
     use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
@@ -53,6 +57,8 @@ mod daemon {
     const SOCK_STREAM: i32 = 1;
     const SOCK_DGRAM: i32 = 2;
     const SIGHUP: i32 = 1;
+    const SIGTERM: i32 = 15;
+    const DEBUG_LOG: &str = "/run/log/journal/minijournal-debug.log";
 
     // ---- 最小 FFI ----
 
@@ -125,21 +131,36 @@ mod daemon {
     }
 
     static RELOAD: AtomicBool = AtomicBool::new(false);
+    static STOP: AtomicBool = AtomicBool::new(false);
 
     extern "C" fn reload_handler(_: i32) {
         RELOAD.store(true, Ordering::SeqCst);
     }
 
+    extern "C" fn stop_handler(_: i32) {
+        STOP.store(true, Ordering::SeqCst);
+    }
+
+    fn trace(msg: &str) {
+        let line = format!("{} {}\n", util::format_time(util::now_us()), msg);
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(DEBUG_LOG) {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+
+    /// unit 里 StandardError=null，stderr 会被丢弃；同时写一份到诊断文件。
+    fn diag(msg: &str) {
+        eprintln!("systemd-journald: {}", msg);
+        trace(msg);
+    }
+
     /// sd_notify：支持 pathname 与 abstract 两种 NOTIFY_SOCKET。
-    fn notify(status: &str) {
+    fn notify(status: &str) -> io::Result<()> {
         let name = match env::var("NOTIFY_SOCKET") {
             Ok(name) => name,
-            Err(_) => return,
+            Err(_) => return Ok(()), // 非 systemd 环境下静默跳过
         };
-        let socket = match UnixDatagram::unbound() {
-            Ok(socket) => socket,
-            Err(_) => return,
-        };
+        let socket = UnixDatagram::unbound()?;
         let mut addr = SockaddrUn {
             sun_family: AF_UNIX,
             sun_path: [0; 108],
@@ -147,20 +168,20 @@ mod daemon {
         let addr_len = if let Some(abstract_name) = name.strip_prefix('@') {
             let bytes = abstract_name.as_bytes();
             if bytes.len() > 106 {
-                return;
+                return Err(io::Error::other("NOTIFY_SOCKET 名称过长"));
             }
             addr.sun_path[1..1 + bytes.len()].copy_from_slice(bytes);
             2 + 1 + bytes.len()
         } else {
             let bytes = name.as_bytes();
             if bytes.len() > 107 {
-                return;
+                return Err(io::Error::other("NOTIFY_SOCKET 路径过长"));
             }
             addr.sun_path[..bytes.len()].copy_from_slice(bytes);
             2 + bytes.len() + 1
         };
         let payload = status.as_bytes();
-        unsafe {
+        let n = unsafe {
             sendto(
                 socket.as_raw_fd(),
                 payload.as_ptr() as *const c_void,
@@ -168,7 +189,36 @@ mod daemon {
                 0,
                 &addr as *const SockaddrUn as *const c_void,
                 addr_len as u32,
-            );
+            )
+        };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 多次重发 READY=1，并在开启 watchdog 时定期 ping。
+    fn notify_loop() {
+        for delay in [0u64, 200, 1000, 3000, 10000] {
+            if delay > 0 {
+                thread::sleep(Duration::from_millis(delay));
+            }
+            match notify("READY=1\n") {
+                Ok(()) => trace("READY=1 已发送"),
+                Err(err) => trace(&format!("READY=1 发送失败: {}", err)),
+            }
+        }
+        if let Some(usec) = env::var("WATCHDOG_USEC")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+        {
+            let period = Duration::from_micros(usec / 2);
+            loop {
+                thread::sleep(period);
+                let _ = notify("WATCHDOG=1\n");
+            }
         }
     }
 
@@ -219,6 +269,10 @@ mod daemon {
         {
             return None;
         }
+        if addr.sun_path[0] == 0 {
+            let end = addr.sun_path[1..].iter().position(|&b| b == 0).map(|p| p + 1).unwrap_or(108);
+            return Some((format!("@{}", String::from_utf8_lossy(&addr.sun_path[1..end])), kind));
+        }
         let end = addr.sun_path.iter().position(|&b| b == 0).unwrap_or(108);
         Some((String::from_utf8_lossy(&addr.sun_path[..end]).into_owned(), kind))
     }
@@ -235,7 +289,7 @@ mod daemon {
             )
         };
         if ret != 0 {
-            eprintln!("systemd-journald: SO_PASSCRED 设置失败: {}", io::Error::last_os_error());
+            diag(&format!("SO_PASSCRED 设置失败: {}", io::Error::last_os_error()));
         }
     }
 
@@ -405,7 +459,7 @@ mod daemon {
         let mut entry = Entry::new(msg.priority, cred.pid, cred.uid, cred.gid);
         entry.fields = msg.fields;
         if let Err(err) = shared.writer.lock().unwrap().write(&mut entry) {
-            eprintln!("systemd-journald: 写入失败: {}", err);
+            diag(&format!("写入失败: {}", err));
             return;
         }
         if shared.verbose {
@@ -452,12 +506,14 @@ mod daemon {
         }
     }
 
+    /// 绝不写进 /var/log/journal/<machine-id>/system.journal：那是原 journald 的
+    /// 文件，写入自定义格式会让原进程判定为损坏并重命名，且原 journalctl 也读不了。
     fn choose_journal_dir(machine_hex: &str) -> PathBuf {
-        let persistent = Path::new("/var/log/journal").join(machine_hex);
+        let persistent = Path::new("/var/log/minijournal").join(machine_hex);
         if fs::create_dir_all(&persistent).is_ok() && writable(&persistent) {
             return persistent;
         }
-        let volatile = Path::new("/run/log/journal").join(machine_hex);
+        let volatile = Path::new("/run/log/minijournal").join(machine_hex);
         let _ = fs::create_dir_all(&volatile);
         volatile
     }
@@ -476,7 +532,7 @@ mod daemon {
                         let mut file = unsafe { File::from_raw_fd(received.fds[0]) };
                         let mut content = Vec::new();
                         if let Err(err) = file.read_to_end(&mut content) {
-                            eprintln!("systemd-journald: 读取 memfd 失败: {}", err);
+                            diag(&format!("读取 memfd 失败: {}", err));
                         }
                         content
                     } else {
@@ -493,7 +549,7 @@ mod daemon {
                     }
                 }
                 Err(err) => {
-                    eprintln!("systemd-journald: native socket 接收错误: {}", err);
+                    diag(&format!("native socket 接收错误: {}", err));
                     thread::sleep(Duration::from_millis(50));
                 }
             }
@@ -517,7 +573,7 @@ mod daemon {
                     }
                 }
                 Err(err) => {
-                    eprintln!("systemd-journald: {} 接收错误: {}", transport, err);
+                    diag(&format!("{} 接收错误: {}", transport, err));
                     thread::sleep(Duration::from_millis(50));
                 }
             }
@@ -534,7 +590,7 @@ mod daemon {
                 Ok(0) => break,
                 Ok(_) => ingest(&shared, protocol::parse_stdout(&line), cred, "stdout"),
                 Err(err) => {
-                    eprintln!("systemd-journald: stdout 读取错误: {}", err);
+                    diag(&format!("stdout 读取错误: {}", err));
                     break;
                 }
             }
@@ -549,7 +605,7 @@ mod daemon {
                     thread::spawn(move || stdout_stream_loop(stream, shared));
                 }
                 Err(err) => {
-                    eprintln!("systemd-journald: stdout accept 错误: {}", err);
+                    diag(&format!("stdout accept 错误: {}", err));
                     thread::sleep(Duration::from_millis(50));
                 }
             }
@@ -560,7 +616,7 @@ mod daemon {
         let file = match File::open("/dev/kmsg") {
             Ok(file) => file,
             Err(err) => {
-                eprintln!("systemd-journald: 无法打开 /dev/kmsg: {}（内核日志不可用）", err);
+                diag(&format!("无法打开 /dev/kmsg: {}（内核日志不可用）", err));
                 return;
             }
         };
@@ -572,7 +628,7 @@ mod daemon {
                     }
                 }
                 Err(err) => {
-                    eprintln!("systemd-journald: /dev/kmsg 读取错误: {}", err);
+                    diag(&format!("/dev/kmsg 读取错误: {}", err));
                     break;
                 }
             }
@@ -582,23 +638,32 @@ mod daemon {
     pub fn run() {
         unsafe {
             signal(SIGHUP, reload_handler as *const () as usize);
+            signal(SIGTERM, stop_handler as *const () as usize);
         }
+        let _ = fs::create_dir_all("/run/log/journal");
+        trace("systemd-journald(minijournal) 启动");
 
         let machine_id = util::read_hex_id("/etc/machine-id");
         let boot_id = util::read_hex_id("/proc/sys/kernel/random/boot_id");
         let machine_hex = protocol::bytes_to_hex(&machine_id);
         let boot_hex = protocol::bytes_to_hex(&boot_id);
         let journal_dir = choose_journal_dir(&machine_hex);
+        trace(&format!("machine_id={} boot_id={} journal_dir={}", machine_hex, boot_hex, journal_dir.display()));
 
-        let writer = JournalWriter::open(
+        let writer = match JournalWriter::open(
             &journal_dir,
             "system",
             DEFAULT_MAX_FILE_SIZE,
             7,
             boot_id,
             machine_id,
-        )
-        .unwrap_or_else(|err| panic!("无法打开 journal 目录 {}: {}", journal_dir.display(), err));
+        ) {
+            Ok(writer) => writer,
+            Err(err) => {
+                diag(&format!("无法打开 journal 目录 {}: {}", journal_dir.display(), err));
+                std::process::exit(1);
+            }
+        };
 
         let shared = Arc::new(Shared {
             writer: Mutex::new(writer),
@@ -613,30 +678,38 @@ mod daemon {
         let _ = set_mode(Path::new(RUN_DIR), 0o755);
 
         // 1) 优先接管 systemd socket activation 传来的 fd
+        let fds = listen_fds();
+        trace(&format!("LISTEN_FDS 数量: {}, NOTIFY_SOCKET: {:?}", fds.len(), env::var("NOTIFY_SOCKET").ok()));
+        thread::spawn(notify_loop);
+
         let mut native = None;
         let mut stdout_listener = None;
         let mut syslog_sockets = Vec::new();
         let mut extra_streams = Vec::new();
 
-        for fd in listen_fds() {
+        for fd in fds {
             match socket_info(fd) {
                 Some((ref path, SOCK_DGRAM)) if path == NATIVE_SOCKET => {
+                    trace(&format!("接管 native socket fd={}", fd));
                     enable_passcred(fd);
                     native = Some(unsafe { UnixDatagram::from_raw_fd(fd) });
                 }
                 Some((ref path, SOCK_STREAM)) if path == STDOUT_SOCKET => {
+                    trace(&format!("接管 stdout listener fd={}", fd));
                     stdout_listener = Some(unsafe { UnixListener::from_raw_fd(fd) });
                 }
                 Some((ref path, SOCK_DGRAM)) if path == DEV_LOG || path == DEVLOG_SOCKET => {
+                    trace(&format!("接管 syslog socket fd={} path={}", fd, path));
                     enable_passcred(fd);
                     syslog_sockets.push(unsafe { UnixDatagram::from_raw_fd(fd) });
                 }
                 // fd store 保留的服务 stdout 连接：路径通常为空
-                Some((_, SOCK_STREAM)) => {
+                Some((ref path, SOCK_STREAM)) => {
+                    trace(&format!("接管 fd store stdout 流 fd={} path={:?}", fd, path));
                     extra_streams.push(unsafe { UnixStream::from_raw_fd(fd) });
                 }
-                _ => {
-                    // audit netlink 等不处理的 fd
+                other => {
+                    trace(&format!("关闭未识别的 activation fd={} info={:?}", fd, other));
                     unsafe { close(fd) };
                 }
             }
@@ -646,7 +719,7 @@ mod daemon {
         if native.is_none() {
             match bind_dgram(NATIVE_SOCKET) {
                 Ok(socket) => native = Some(socket),
-                Err(err) => eprintln!("systemd-journald: 无法绑定 native socket: {}", err),
+                Err(err) => diag(&format!("无法绑定 native socket: {}", err)),
             }
         }
         if let Some(socket) = native {
@@ -659,14 +732,14 @@ mod daemon {
             match symlink(DEVLOG_SOCKET, DEV_LOG) {
                 Ok(()) => {}
                 Err(err) => {
-                    eprintln!("systemd-journald: 无法创建 /dev/log 符号链接: {}", err);
+                    diag(&format!("无法创建 /dev/log 符号链接: {}", err));
                     paths.push(DEV_LOG);
                 }
             }
             for path in paths {
                 match bind_dgram(path) {
                     Ok(socket) => syslog_sockets.push(socket),
-                    Err(err) => eprintln!("systemd-journald: 无法绑定 {}: {}", path, err),
+                    Err(err) => diag(&format!("无法绑定 {}: {}", path, err)),
                 }
             }
         }
@@ -687,7 +760,7 @@ mod daemon {
                     let _ = set_mode(Path::new(STDOUT_SOCKET), 0o666);
                     stdout_listener = Some(listener);
                 }
-                Err(err) => eprintln!("systemd-journald: 无法绑定 stdout socket: {}", err),
+                Err(err) => diag(&format!("无法绑定 stdout socket: {}", err)),
             }
         }
         if let Some(listener) = stdout_listener {
@@ -706,7 +779,7 @@ mod daemon {
         thread::spawn(move || loop {
             thread::sleep(Duration::from_secs(1));
             if let Err(err) = sync_shared.writer.lock().unwrap().sync() {
-                eprintln!("systemd-journald: journal 同步失败: {}", err);
+                diag(&format!("journal 同步失败: {}", err));
             }
         });
 
@@ -727,12 +800,24 @@ mod daemon {
             "internal",
         );
 
-        // Type=notify-reload 要求就绪信号
-        notify("READY=1\n");
+        // Type=notify-reload 要求就绪信号（notify_loop 会重发）
+        match notify("READY=1\n") {
+            Ok(()) => trace("启动就绪信号已发送"),
+            Err(err) => trace(&format!("启动就绪信号发送失败: {}", err)),
+        }
+        trace("所有日志源已启动，进入主循环");
 
         loop {
+            if STOP.load(Ordering::SeqCst) {
+                let _ = notify("STOPPING=1\n");
+                trace("收到 SIGTERM，正常退出");
+                break;
+            }
             if RELOAD.swap(false, Ordering::SeqCst) {
-                notify("READY=1\n");
+                match notify("READY=1\n") {
+                    Ok(()) => trace("reload 后重新就绪"),
+                    Err(err) => trace(&format!("reload 就绪信号失败: {}", err)),
+                }
             }
             thread::sleep(Duration::from_millis(200));
         }

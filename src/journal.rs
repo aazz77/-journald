@@ -180,8 +180,31 @@ impl JournalWriter {
         } else {
             let mut probe = BufReader::new(File::open(&path)?);
             let mut header = [0u8; HEADER_LEN];
-            if probe.read_exact(&mut header).is_err() || &header[..4] != FILE_MAGIC {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "活动 journal 文件头损坏"));
+            let bad = probe.read_exact(&mut header).is_err()
+                || &header[..4] != FILE_MAGIC
+                || u32::from_le_bytes([header[4], header[5], header[6], header[7]]) != VERSION;
+            if bad {
+                // 不 panic、也不覆盖原文件：把不兼容的文件挪开再重建。
+                // 这一分支通常只在误把日志写到别的 journald 目录时触发。
+                drop(probe);
+                let stamp = crate::util::format_time(crate::util::now_us())
+                    .replace('-', "")
+                    .replace(':', "")
+                    .replace(' ', "-")
+                    .replace('.', "-");
+                let quarantine = self
+                    .dir
+                    .join(format!("{}.incompatible-{}", active_name(&self.base), stamp));
+                if fs::rename(&path, &quarantine).is_err() {
+                    let _ = fs::remove_file(&path);
+                }
+                if path.exists() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("无法隔离不兼容的 journal 文件 {}", path.display()),
+                    ));
+                }
+                return self.open_active();
             }
         }
         self.file = Some(file);
@@ -471,6 +494,28 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].message(), "hello journal");
         assert_eq!(entries[0].tag(), "test");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incompatible_file_is_quarantined() {
+        let dir = std::env::temp_dir().join(format!("minijournal-incompat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("system.journal"), b"other journald format").unwrap();
+        {
+            let mut w = JournalWriter::open(&dir, "system", 1024 * 1024, 3, [0u8; 16], [0u8; 16]).unwrap();
+            let mut e = Entry::new(6, 1, 0, 0);
+            e.set("MESSAGE", "fresh");
+            w.write(&mut e).unwrap();
+        }
+        let entries = read_all(&dir, "system").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message(), "fresh");
+        let quarantined = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).any(|e| {
+            e.file_name().to_string_lossy().contains("incompatible-")
+        });
+        assert!(quarantined, "原文件应被隔离而不是覆盖");
         let _ = fs::remove_dir_all(&dir);
     }
 

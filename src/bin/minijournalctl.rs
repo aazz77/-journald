@@ -173,11 +173,11 @@ fn default_dir() -> PathBuf {
     }
     let machine = util::read_hex_id("/etc/machine-id");
     let hex = protocol::bytes_to_hex(&machine);
-    let persistent = Path::new("/var/log/journal").join(&hex);
+    let persistent = Path::new("/var/log/minijournal").join(&hex);
     if persistent.exists() {
         return persistent;
     }
-    Path::new("/run/log/journal").join(hex)
+    Path::new("/run/log/minijournal").join(hex)
 }
 
 fn print_entry(entry: &Entry, opts: &Options) {
