@@ -1,15 +1,14 @@
-name: linux arm64 ci
+name: linux x64 ci
 
 on:
   workflow_dispatch:
-  
-
+  push:
+    branches: [main, master]
 env:
-  BIN_NAME: systemd-journal
-
+  BIN_NAME: supx
 jobs:
-  build-arm64-musl:
-    runs-on: ubuntu-24.04-arm
+  build-x86_64-musl:
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -17,25 +16,33 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-unknown-linux-musl
+          targets: x86_64-unknown-linux-musl
+
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: linux-arm64
+          key: linux-x86_64
 
       - name: Install musl tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Build (aarch64-unknown-linux-musl, release)
-        run: cargo build --release --target aarch64-unknown-linux-musl
+      - name: Build (x86_64-unknown-linux-musl, release)
+        run: cargo build --release --target x86_64-unknown-linux-musl --bin systemd-journald
 
-      - name: Collect artifact
-        run: |
-          cp target/aarch64-unknown-linux-musl/release/${{ env.BIN_NAME }} ${{ env.BIN_NAME }}-linux-arm64
+      - name: Build (x86_64-unknown-linux-musl, release)
+        run: cargo build --release --target x86_64-unknown-linux-musl --bin minijournalctl
+
+     
       
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: test
           prerelease: true
-          files: ${{ env.BIN_NAME }}-linux-arm64
+          files: |
+            target/x86_64-unknown-linux-musl/release/systemd-journald
+            target/x86_64-unknown-linux-musl/release/minijournalctl
+
+
+
+          
