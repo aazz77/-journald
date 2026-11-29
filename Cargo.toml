@@ -14,7 +14,7 @@ path = "src/bin/systemd-journald.rs"
 
 [[bin]]
 name = "journalctl"
-path = "src/bin/minijournalctl.rs"
+path = "src/bin/journalctl.rs"
 
 [profile.release]
 opt-level = 2
