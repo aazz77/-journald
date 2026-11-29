@@ -2,8 +2,8 @@ name: linux x64 ci
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main, master]
+
+
 env:
   BIN_NAME: supx
 jobs:
@@ -30,7 +30,7 @@ jobs:
         run: cargo build --release --target x86_64-unknown-linux-musl --bin systemd-journald
 
       - name: Build (x86_64-unknown-linux-musl, release)
-        run: cargo build --release --target x86_64-unknown-linux-musl --bin minijournalctl
+        run: cargo build --release --target x86_64-unknown-linux-musl --bin journalctl
 
      
       
@@ -41,7 +41,7 @@ jobs:
           prerelease: true
           files: |
             target/x86_64-unknown-linux-musl/release/systemd-journald
-            target/x86_64-unknown-linux-musl/release/minijournalctl
+            target/x86_64-unknown-linux-musl/release/journalctl
 
 
 
