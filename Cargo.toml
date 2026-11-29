@@ -1,11 +1,12 @@
 [package]
-name = "journal"
+name = "journald"
 version = "0.1.0"
 edition = "2021"
-description = "A minimal, drop-in-style systemd-journald replacement in pure Rust"
+description = "Pure-Rust systemd-journald and journalctl using the native systemd journal file format"
+license = "LGPL-2.1-or-later"
 
 [lib]
-name = "journal"
+name = "journald"
 path = "src/lib.rs"
 
 [[bin]]
@@ -16,6 +17,14 @@ path = "src/bin/systemd-journald.rs"
 name = "journalctl"
 path = "src/bin/journalctl.rs"
 
+[dependencies]
+regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }
+ruzstd = "0.8"
+lzma-rs = "0.3"
+
 [profile.release]
-opt-level = 2
+opt-level = 3
 strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
