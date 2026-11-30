@@ -215,8 +215,8 @@ pub fn parse_timestamp(input: &str, now_us: u64) -> Option<u64> {
         Some(b) => (b.trim(), true),
         None => (s, false),
     };
-    let (date, time) = if body.contains('-') && body.as_bytes().first().map_or(false, |c| c.is_ascii_digit()) {
-        match body.split_once(|c| c == ' ' || c == 'T') {
+    let (date, time) = if body.contains('-') && body.as_bytes().first().is_some_and(|c| c.is_ascii_digit()) {
+        match body.split_once([' ', 'T']) {
             Some((d, t)) => (Some(d), Some(t.trim())),
             None => (Some(body), None),
         }

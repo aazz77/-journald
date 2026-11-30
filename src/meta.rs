@@ -211,6 +211,12 @@ fn start_time(pid: u32) -> u64 {
         .unwrap_or(0)
 }
 
+impl Default for MetaCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MetaCache {
     pub fn new() -> Self {
         MetaCache { map: HashMap::new(), ttl: Duration::from_secs(2) }

@@ -189,7 +189,7 @@ fn unescape_kmsg(s: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {
-        if s[i] == b'\\' && i + 3 < s.len() + 0 && s[i + 1] == b'x' {
+        if s[i] == b'\\' && i + 3 < s.len() && s[i + 1] == b'x' {
             if let Ok(h) = u8::from_str_radix(&String::from_utf8_lossy(&s[i + 2..i + 4]), 16) {
                 out.push(h);
                 i += 4;

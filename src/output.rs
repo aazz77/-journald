@@ -134,7 +134,7 @@ pub fn entry_to_json(e: &OwnedEntry, o: &OutOpts, pretty: bool) -> String {
         out.push_str(colon);
     };
     for (k, v) in &meta {
-        if o.fields.as_ref().map_or(true, |f| f.contains(k)) {
+        if o.fields.as_ref().is_none_or(|f| f.contains(k)) {
             push_key(&mut out, k);
             json_escape(v, &mut out);
         }

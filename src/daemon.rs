@@ -184,7 +184,7 @@ impl Shared {
             }
         }
 
-        let root_sender = cred.map_or(false, |c| c.uid == 0);
+        let root_sender = cred.is_some_and(|c| c.uid == 0);
         let mut object_pid: Option<u32> = None;
         let mut items: Vec<Vec<u8>> = Vec::with_capacity(fields.len() + 24);
         for (k, v) in &fields {
@@ -441,7 +441,7 @@ fn stream_emit(sh: &Shared, cfg: &StreamCfg, stream_id: &str, cred: Cred, line: 
 }
 
 fn parse_stream_header(lines: &[String]) -> StreamCfg {
-    let flag = |i: usize| lines.get(i).map_or(false, |s| s.trim() == "1");
+    let flag = |i: usize| lines.get(i).is_some_and(|s| s.trim() == "1");
     StreamCfg {
         identifier: lines.first().cloned().unwrap_or_default(),
         priority: lines.get(2).and_then(|s| s.trim().parse().ok()).filter(|p: &u16| *p <= 191).unwrap_or(6),
@@ -625,11 +625,9 @@ fn varlink_handle(sh: &Shared, req: &str, cred: Cred) -> String {
 }
 
 fn varlink_loop(l: UnixListener, sh: Arc<Shared>) {
-    for s in l.incoming() {
-        if let Ok(s) = s {
-            let sh = sh.clone();
-            thread::spawn(move || varlink_conn(s, sh));
-        }
+    for s in l.incoming().flatten() {
+        let sh = sh.clone();
+        thread::spawn(move || varlink_conn(s, sh));
     }
 }
 
@@ -858,9 +856,9 @@ fn maintenance_loop(sh: Arc<Shared>) {
         thread::sleep(Duration::from_secs(1));
         tick += 1;
         for (key, n) in sh.limiter.lock().unwrap().sweep(Instant::now()) {
-            sh.log_suppressed(&key, n as u32);
+            sh.log_suppressed(&key, n);
         }
-        if tick % 5 == 0 {
+        if tick.is_multiple_of(5) {
             *sh.hostname.lock().unwrap() = hostname_cached();
         }
         {
@@ -869,7 +867,7 @@ fn maintenance_loop(sh: Arc<Shared>) {
             if st.is_dirty() && st.last_sync.elapsed() >= Duration::from_micros(interval) {
                 let _ = st.sync();
             }
-            if tick % 60 == 0 {
+            if tick.is_multiple_of(60) {
                 st.maintenance();
             }
         }

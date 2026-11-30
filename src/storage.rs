@@ -91,7 +91,7 @@ fn scan_seqnum(dir: &Path) -> Option<(Id128, u64)> {
         let _ = r.refresh();
         let tail_seq = r.h.tail_entry_seqnum;
         let key = f.tail_realtime;
-        if best.as_ref().map_or(true, |b| key >= b.0) {
+        if best.as_ref().is_none_or(|b| key >= b.0) {
             best = Some((key, r.h.seqnum_id, tail_seq));
         }
     }
@@ -151,11 +151,10 @@ impl Storage {
             StorageMode::Auto | StorageMode::Persistent => !(flushed && s.system.is_some()),
             StorageMode::None => false,
         };
-        if need_runtime || s.system.is_none() {
-            if ensure_dir(&run_dir, journal_gid).is_ok() {
+        if (need_runtime || s.system.is_none())
+            && ensure_dir(&run_dir, journal_gid).is_ok() {
                 s.runtime = Some(s.new_backend(run_dir, true));
             }
-        }
         s.uses_system = s.system.is_some() && (flushed || s.runtime.is_none());
         s
     }
@@ -393,7 +392,11 @@ impl Storage {
                 Ok(r) => r,
                 Err(_) => continue,
             };
-            for &off in &r.entries {
+            for k in 0..r.entry_count() {
+                let off = match r.entry_offset(k) {
+                    Some(o) => o,
+                    None => continue,
+                };
                 let info = match r.entry_info(off) {
                     Some(i) => i,
                     None => continue,

@@ -32,7 +32,7 @@ pub fn find_journald_pid() -> Option<i32> {
     for e in fs::read_dir("/proc").ok()?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if let Ok(pid) = name.parse::<i32>() {
-            if fs::read_to_string(format!("/proc/{}/comm", pid)).map_or(false, |c| c.trim() == "systemd-journal") {
+            if fs::read_to_string(format!("/proc/{}/comm", pid)).is_ok_and(|c| c.trim() == "systemd-journal") {
                 return Some(pid);
             }
         }

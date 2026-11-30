@@ -1,10 +1,15 @@
-//! journal 文件读取器：mmap + 条目索引。兼容 systemd 写出的 compact 格式以及
+//! journal 文件读取器：mmap + entry array 链惰性定位。兼容 systemd 写出的 compact 格式以及
 //! LZ4 / ZSTD / XZ 压缩的 data 对象，所有偏移访问都做边界检查（损坏文件不会 panic）。
+//!
+//! 内存模型：不建全量条目索引（O(条目数) 堆内存），只缓存数组链上各数组的
+//! （偏移, 首条全局序号, 有效 item 数）——O(数组块数)，每块容纳数千条目。
+//! 定位第 k 条 entry 时按缓存二分找到所属数组，再直接从 mmap 读取 item。
 
 use crate::format::*;
 use crate::sys::Mmap;
 use crate::util::Id128;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
@@ -12,16 +17,32 @@ use std::path::{Path, PathBuf};
 
 const MAX_DECOMPRESSED: usize = 256 << 20;
 
+/// entry array 链上单个数组的缓存节点。
+#[derive(Clone, Copy)]
+struct ArrayNode {
+    /// 数组对象偏移
+    off: u64,
+    /// 该数组首条 entry 的全局序号（前面所有数组有效 item 数之和）
+    start: u64,
+    /// 缓存时的有效 item 数；仅链上最后一个数组会因追加而增长，定位时按需重扫
+    valid: u64,
+}
+
+#[derive(Default)]
+struct ChainCache {
+    nodes: Vec<ArrayNode>,
+    /// 链已走到末尾（next 指针为 0 或无效）
+    end: bool,
+}
+
 pub struct JournalReader {
     pub path: PathBuf,
     file: File,
     map: Mmap,
     pub h: Header,
     pub compact: bool,
-    /// 按 seqnum 顺序排列的 entry 对象偏移
-    pub entries: Vec<u64>,
-    arr_off: u64,
-    arr_idx: u64,
+    /// entry array 链的惰性缓存（RefCell：定位接口保持 &self，缓存是实现细节）
+    cache: RefCell<ChainCache>,
     pub dev: u64,
     pub ino: u64,
 }
@@ -50,34 +71,30 @@ impl JournalReader {
             return Err(format!("unsupported incompatible flags 0x{:x}", h.incompatible & !INCOMPAT_SUPPORTED));
         }
         let compact = h.incompatible & INCOMPAT_COMPACT != 0;
-        let mut r = JournalReader {
+        let r = JournalReader {
             path: path.to_path_buf(),
             file,
             map,
             h,
             compact,
-            entries: Vec::new(),
-            arr_off: 0,
-            arr_idx: 0,
+            cache: RefCell::new(ChainCache::default()),
             dev: meta.dev(),
             ino: meta.ino(),
         };
-        r.load_entries();
         Ok(r)
     }
 
-    /// 重新读取头与新追加的条目；返回是否有变化。
+    /// 重新读取头；返回是否可能有新数据（状态或条目数变化）。
     pub fn refresh(&mut self) -> io::Result<bool> {
         let len = self.file.metadata()?.len() as usize;
         if len > self.map.len() {
             self.map = Mmap::map(&self.file, len)?;
         }
-        let before = (self.entries.len(), self.h.state, self.h.n_entries);
+        let before = (self.h.state, self.h.n_entries);
         if let Ok(h) = Header::parse(self.map.as_slice()) {
             self.h = h;
         }
-        self.load_entries();
-        Ok(before != (self.entries.len(), self.h.state, self.h.n_entries))
+        Ok(before != (self.h.state, self.h.n_entries))
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -95,7 +112,7 @@ impl JournalReader {
 
     /// (type, flags, size)
     pub fn obj_header(&self, off: u64) -> Option<(u8, u8, u64)> {
-        if off < self.h.header_size || off % 8 != 0 {
+        if off < self.h.header_size || !off.is_multiple_of(8) {
             return None;
         }
         let b = self.slice(off, 16)?;
@@ -114,57 +131,143 @@ impl JournalReader {
         }
     }
 
-    fn load_entries(&mut self) {
-        let target = (self.h.n_entries as usize).min(self.map.len() / ENTRY_ITEMS_OFFSET as usize);
+    /// 有效条目数：以头部 n_entries 为准，按文件大小兜底（防损坏头导致的巨大值）。
+    pub fn entry_count(&self) -> usize {
+        (self.h.n_entries as usize).min(self.map.len() / ENTRY_ITEMS_OFFSET as usize)
+    }
+
+    /// entry array 对象的 item 容量（按对象 size 计算）。
+    fn array_cap(&self, off: u64) -> Option<u64> {
+        let (typ, _, size) = self.obj_header(off)?;
+        if typ != OBJ_ENTRY_ARRAY || size < ENTRY_ARRAY_ITEMS_OFFSET {
+            return None;
+        }
+        Some((size - ENTRY_ARRAY_ITEMS_OFFSET) / self.item_size())
+    }
+
+    /// 数组中有效 item 数：遇 0 槽位（尚未写入）即停止。
+    /// 不逐项校验 entry 对象——那会把全文件的页摸进 RSS；
+    /// 单条 entry 的合法性由 entry_info 在实际读取时校验。
+    fn array_valid_items(&self, off: u64) -> u64 {
+        let cap = self.array_cap(off).unwrap_or(0);
         let isz = self.item_size();
-        while self.entries.len() < target {
-            if self.arr_off == 0 {
-                self.arr_off = self.h.entry_array_offset;
-                self.arr_idx = 0;
-                if self.arr_off == 0 {
-                    return;
-                }
-            }
-            let (typ, _, size) = match self.obj_header(self.arr_off) {
-                Some(v) => v,
-                None => return,
+        let mut n = 0u64;
+        while n < cap {
+            let p = off + ENTRY_ARRAY_ITEMS_OFFSET + n * isz;
+            let v = if self.compact {
+                self.slice(p, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as u64)
+            } else {
+                self.u64_at(p)
             };
-            if typ != OBJ_ENTRY_ARRAY || size < ENTRY_ARRAY_ITEMS_OFFSET {
+            match v {
+                Some(o) if o != 0 => n += 1,
+                _ => break,
+            }
+        }
+        n
+    }
+
+    /// 扩展缓存，确保第 upto 条 entry（全局序号）落在某个缓存节点上。
+    /// 已写满的数组不可变，仅链尾数组可能因追加而变长——覆盖不足时重扫链尾。
+    fn extend_cache(&self, upto: usize) {
+        let upto = upto as u64;
+        let mut c = self.cache.borrow_mut();
+        if c.nodes.is_empty() {
+            if c.end {
                 return;
             }
-            let cap = (size - ENTRY_ARRAY_ITEMS_OFFSET) / isz;
-            while self.arr_idx < cap && self.entries.len() < target {
-                let p = self.arr_off + ENTRY_ARRAY_ITEMS_OFFSET + self.arr_idx * isz;
+            let head = self.h.entry_array_offset;
+            if head == 0 || self.array_cap(head).is_none() {
+                c.end = true;
+                return;
+            }
+            let valid = self.array_valid_items(head);
+            c.nodes.push(ArrayNode { off: head, start: 0, valid });
+        }
+        loop {
+            let last = *c.nodes.last().unwrap();
+            if last.start + last.valid > upto {
+                return; // 已覆盖
+            }
+            // 覆盖不足：链尾数组可能已增长，重扫
+            let fresh = self.array_valid_items(last.off);
+            if last.start + fresh > upto {
+                c.nodes.last_mut().unwrap().valid = fresh;
+                return;
+            }
+            c.nodes.last_mut().unwrap().valid = fresh;
+            let next = self.u64_at(last.off + 16).unwrap_or(0);
+            if next == 0 || self.array_cap(next).is_none() {
+                c.end = true;
+                return;
+            }
+            let valid = self.array_valid_items(next);
+            if valid == 0 {
+                c.end = true;
+                return;
+            }
+            c.nodes.push(ArrayNode { off: next, start: last.start + fresh, valid });
+        }
+    }
+
+    /// 第 idx 条 entry（按 seqnum 顺序）的对象偏移。
+    pub fn entry_offset(&self, idx: usize) -> Option<u64> {
+        if idx >= self.entry_count() {
+            return None;
+        }
+        self.extend_cache(idx);
+        let c = self.cache.borrow();
+        let i = match c.nodes.binary_search_by_key(&(idx as u64), |n| n.start) {
+            Ok(i) => i,
+            Err(ins) => ins.checked_sub(1)?,
+        };
+        let n = &c.nodes[i];
+        let within = idx as u64 - n.start;
+        if within >= n.valid {
+            return None;
+        }
+        let p = n.off + ENTRY_ARRAY_ITEMS_OFFSET + within * self.item_size();
+        if self.compact {
+            self.slice(p, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as u64)
+        } else {
+            self.u64_at(p)
+        }
+    }
+
+    /// 沿 entry array 链流式遍历 entry 偏移（不建索引）；f 返回 false 提前终止。
+    pub fn walk_entries<F: FnMut(u64) -> bool>(&self, mut f: F) -> u64 {
+        let count = self.entry_count() as u64;
+        let isz = self.item_size();
+        let mut arr = self.h.entry_array_offset;
+        let mut k = 0u64;
+        while arr != 0 && k < count {
+            let cap = match self.array_cap(arr) {
+                Some(c) => c,
+                None => break,
+            };
+            for i in 0..cap {
+                if k >= count {
+                    return k;
+                }
+                let p = arr + ENTRY_ARRAY_ITEMS_OFFSET + i * isz;
                 let v = if self.compact {
                     self.slice(p, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as u64)
                 } else {
                     self.u64_at(p)
                 };
                 match v {
-                    Some(0) | None => return, // 尚未写入
-                    Some(off) => {
-                        if self.obj_header(off).map_or(true, |(t, _, _)| t != OBJ_ENTRY)
-                            || self.entries.last().map_or(false, |&l| off <= l)
-                        {
-                            return; // 无效，或偏移没有递增（损坏/成环）
+                    Some(off) if off != 0 && self.obj_header(off).is_some_and(|(t, _, _)| t == OBJ_ENTRY) => {
+                        if !f(off) {
+                            return k;
                         }
-                        self.entries.push(off);
-                        self.arr_idx += 1;
+                        k += 1;
                     }
+                    _ => return k, // 0 槽位或非法 entry：链到此为止
                 }
             }
-            if self.entries.len() >= target {
-                return;
-            }
-            // 本数组已读完，跳到下一个
-            match self.u64_at(self.arr_off + 16) {
-                Some(next) if next != 0 => {
-                    self.arr_off = next;
-                    self.arr_idx = 0;
-                }
-                _ => return,
-            }
+            arr = self.u64_at(arr + 16).unwrap_or(0);
         }
+        k
     }
 
     pub fn entry_info(&self, off: u64) -> Option<EntryInfo> {
@@ -185,7 +288,7 @@ impl JournalReader {
     }
 
     pub fn entry_realtime(&self, idx: usize) -> Option<u64> {
-        self.entry_info(*self.entries.get(idx)?).map(|e| e.realtime)
+        self.entry_info(self.entry_offset(idx)?).map(|e| e.realtime)
     }
 
     /// 返回一个条目的全部 "KEY=VALUE" 载荷（必要时解压）。

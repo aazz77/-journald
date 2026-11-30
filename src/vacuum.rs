@@ -98,9 +98,9 @@ pub fn vacuum(dir: &Path, lim: &VacuumLimits) -> VacuumResult {
     let mut n_archived = archived.len() as u64;
     let mut res = VacuumResult { freed: 0, deleted: Vec::new() };
     for f in archived {
-        let too_old = lim.cutoff_realtime.map_or(false, |c| f.tail_realtime < c);
-        let too_big = lim.max_use.map_or(false, |m| total > m);
-        let too_many = lim.max_files.map_or(false, |m| n_archived > m);
+        let too_old = lim.cutoff_realtime.is_some_and(|c| f.tail_realtime < c);
+        let too_big = lim.max_use.is_some_and(|m| total > m);
+        let too_many = lim.max_files.is_some_and(|m| n_archived > m);
         if !(too_old || too_big || too_many) {
             break; // 按时间升序：当前文件都不需要删，更新的文件也不需要
         }

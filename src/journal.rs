@@ -250,7 +250,7 @@ impl Journal {
         paths.retain(|p| {
             let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let is_user = name.starts_with("user-");
-            !(self.spec.only_system && is_user) && !(self.spec.only_user && !is_user)
+            !(self.spec.only_system && is_user || self.spec.only_user && !is_user)
         });
         paths.sort();
         paths
@@ -303,7 +303,7 @@ impl Journal {
     }
 
     pub fn total_entries(&self) -> usize {
-        self.files.iter().map(|f| f.entries.len()).sum()
+        self.files.iter().map(|f| f.entry_count()).sum()
     }
 
     pub fn positions(&self) -> Vec<usize> {
@@ -322,7 +322,7 @@ impl Journal {
 
     pub fn seek_tail(&mut self) {
         for (i, f) in self.files.iter().enumerate() {
-            self.pos[i] = f.entries.len();
+            self.pos[i] = f.entry_count();
         }
     }
 
@@ -340,16 +340,20 @@ impl Journal {
             let mut idx = if c.realtime.is_some() { partition(f, t) } else { 0 };
             let mut exact = false;
             let mut k = idx;
-            while k < f.entries.len() {
-                let info = match f.entry_info(f.entries[k]) {
+            while k < f.entry_count() {
+                let off = match f.entry_offset(k) {
+                    Some(o) => o,
+                    None => break,
+                };
+                let info = match f.entry_info(off) {
                     Some(i) => i,
                     None => break,
                 };
                 if c.realtime.is_some() && info.realtime != t {
                     break;
                 }
-                let same_seq = c.seqnum_id.map_or(false, |s| s == f.h.seqnum_id) && c.seqnum == Some(info.seqnum);
-                let same_xor = c.xor_hash == Some(info.xor_hash) && c.monotonic.map_or(true, |m| m == info.monotonic);
+                let same_seq = (c.seqnum_id == Some(f.h.seqnum_id)) && c.seqnum == Some(info.seqnum);
+                let same_xor = c.xor_hash == Some(info.xor_hash) && c.monotonic.is_none_or(|m| m == info.monotonic);
                 if same_seq || same_xor {
                     exact = true;
                     idx = k;
@@ -378,7 +382,7 @@ impl Journal {
                 return false;
             }
         }
-        if f.since.map_or(false, |s| info.realtime < s) || f.until.map_or(false, |u| info.realtime > u) {
+        if f.since.is_some_and(|s| info.realtime < s) || f.until.is_some_and(|u| info.realtime > u) {
             return false;
         }
         if !f.needs_payloads() {
@@ -393,7 +397,7 @@ impl Journal {
                 .iter()
                 .find_map(|p| p.strip_prefix(b"PRIORITY=").and_then(|v| std::str::from_utf8(v).ok()?.parse::<u8>().ok()))
                 .unwrap_or(6);
-            if f.prio_min.map_or(false, |m| p < m) || f.prio_max.map_or(false, |m| p > m) {
+            if f.prio_min.is_some_and(|m| p < m) || f.prio_max.is_some_and(|m| p > m) {
                 return false;
             }
         }
@@ -401,7 +405,7 @@ impl Journal {
             return false;
         }
         if !f.not_idents.is_empty()
-            && payloads.iter().any(|p| p.strip_prefix(b"SYSLOG_IDENTIFIER=").map_or(false, |v| f.not_idents.iter().any(|n| n == v)))
+            && payloads.iter().any(|p| p.strip_prefix(b"SYSLOG_IDENTIFIER=").is_some_and(|v| f.not_idents.iter().any(|n| n == v)))
         {
             return false;
         }
@@ -438,10 +442,17 @@ impl Journal {
         'outer: loop {
             let mut best: Option<(usize, (u64, Id128, u64), EntryInfo)> = None;
             for (fi, f) in self.files.iter().enumerate() {
-                if self.pos[fi] >= f.entries.len() {
+                if self.pos[fi] >= f.entry_count() {
                     continue;
                 }
-                let info = match f.entry_info(f.entries[self.pos[fi]]) {
+                let off = match f.entry_offset(self.pos[fi]) {
+                    Some(o) => o,
+                    None => {
+                        self.pos[fi] += 1;
+                        continue 'outer;
+                    }
+                };
+                let info = match f.entry_info(off) {
                     Some(i) => i,
                     None => {
                         self.pos[fi] += 1;
@@ -449,15 +460,21 @@ impl Journal {
                     }
                 };
                 let key = (info.realtime, f.h.seqnum_id, info.seqnum);
-                if best.as_ref().map_or(true, |b| key_cmp(&key, &b.1) == Ordering::Less) {
+                if best.as_ref().is_none_or(|b| key_cmp(&key, &b.1) == Ordering::Less) {
                     best = Some((fi, key, info));
                 }
             }
             let (fi, _, info) = best?;
-            if self.filter.until.map_or(false, |u| info.realtime > u) {
+            if self.filter.until.is_some_and(|u| info.realtime > u) {
                 return None;
             }
-            let off = self.files[fi].entries[self.pos[fi]];
+            let off = match self.files[fi].entry_offset(self.pos[fi]) {
+                Some(o) => o,
+                None => {
+                    self.pos[fi] += 1;
+                    continue 'outer;
+                }
+            };
             self.pos[fi] += 1;
             if self.passes(fi, off, &info) {
                 if let Some(e) = self.materialize(fi, off, &info) {
@@ -474,7 +491,14 @@ impl Journal {
                 if self.pos[fi] == 0 {
                     continue;
                 }
-                let info = match f.entry_info(f.entries[self.pos[fi] - 1]) {
+                let off = match f.entry_offset(self.pos[fi] - 1) {
+                    Some(o) => o,
+                    None => {
+                        self.pos[fi] -= 1;
+                        continue 'outer;
+                    }
+                };
+                let info = match f.entry_info(off) {
                     Some(i) => i,
                     None => {
                         self.pos[fi] -= 1;
@@ -482,16 +506,19 @@ impl Journal {
                     }
                 };
                 let key = (info.realtime, f.h.seqnum_id, info.seqnum);
-                if best.as_ref().map_or(true, |b| key_cmp(&key, &b.1) == Ordering::Greater) {
+                if best.as_ref().is_none_or(|b| key_cmp(&key, &b.1) == Ordering::Greater) {
                     best = Some((fi, key, info));
                 }
             }
             let (fi, _, info) = best?;
-            if self.filter.since.map_or(false, |s| info.realtime < s) {
+            if self.filter.since.is_some_and(|s| info.realtime < s) {
                 return None;
             }
             self.pos[fi] -= 1;
-            let off = self.files[fi].entries[self.pos[fi]];
+            let off = match self.files[fi].entry_offset(self.pos[fi]) {
+                Some(o) => o,
+                None => continue 'outer,
+            };
             if self.passes(fi, off, &info) {
                 if let Some(e) = self.materialize(fi, off, &info) {
                     return Some(e);
@@ -538,10 +565,10 @@ impl Journal {
     pub fn boots(&self) -> Vec<BootInfo> {
         let mut map: BTreeMap<Id128, (u64, u64)> = BTreeMap::new();
         for f in &self.files {
-            if f.entries.is_empty() {
+            if f.entry_count() == 0 {
                 continue;
             }
-            scan_boots(f, 0, f.entries.len() - 1, &mut map);
+            scan_boots(f, 0, f.entry_count() - 1, &mut map);
         }
         let mut v: Vec<BootInfo> = map.into_iter().map(|(b, (first, last))| BootInfo { boot_id: b, first, last }).collect();
         v.sort_by_key(|b| b.first);
@@ -550,7 +577,7 @@ impl Journal {
 }
 
 fn partition(f: &JournalReader, us: u64) -> usize {
-    let (mut lo, mut hi) = (0usize, f.entries.len());
+    let (mut lo, mut hi) = (0usize, f.entry_count());
     while lo < hi {
         let mid = (lo + hi) / 2;
         match f.entry_realtime(mid) {
@@ -562,7 +589,7 @@ fn partition(f: &JournalReader, us: u64) -> usize {
 }
 
 fn boot_at(f: &JournalReader, idx: usize) -> Option<(Id128, u64)> {
-    f.entry_info(f.entries[idx]).map(|i| (i.boot_id, i.realtime))
+    f.entry_info(f.entry_offset(idx)?).map(|i| (i.boot_id, i.realtime))
 }
 
 fn scan_boots(f: &JournalReader, lo: usize, hi: usize, map: &mut BTreeMap<Id128, (u64, u64)>) {

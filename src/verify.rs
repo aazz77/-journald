@@ -181,17 +181,25 @@ pub fn verify_file(path: &Path) -> Vec<String> {
             }
         }
     }
-    // entry array 链
-    if r.entries.len() as u64 != h.n_entries {
-        problems.push(format!("entry array chain yields {} of {} entries", r.entries.len(), h.n_entries));
-    } else if r.entries != entry_offsets {
+    // entry array 链：数量与顺序须与 arena 内 entry 对象一致
+    let mut chain_count = 0u64;
+    let mut order_ok = true;
+    r.walk_entries(|off| {
+        chain_count += 1;
+        if entry_offsets.get(chain_count as usize - 1) != Some(&off) {
+            order_ok = false;
+        }
+        true
+    });
+    if chain_count != h.n_entries {
+        problems.push(format!("entry array chain yields {} of {} entries", chain_count, h.n_entries));
+    } else if !order_ok {
         problems.push("entry array order does not match the entry object order".into());
     }
-    if h.n_entries > 0 {
-        if h.head_entry_seqnum == 0 || h.tail_entry_seqnum < h.head_entry_seqnum {
+    if h.n_entries > 0
+        && (h.head_entry_seqnum == 0 || h.tail_entry_seqnum < h.head_entry_seqnum) {
             problems.push("invalid head/tail sequence numbers".into());
         }
-    }
     problems
 }
 
