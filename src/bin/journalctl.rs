@@ -177,7 +177,7 @@ fn looks_like_lines(s: &str) -> bool {
 }
 
 fn looks_like_boot(s: &str) -> bool {
-    let t = s.trim_start_matches(|c| c == '+' || c == '-');
+    let t = s.trim_start_matches(['+', '-']);
     (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit())) || (s.len() >= 32 && s[..32].chars().all(|c| c.is_ascii_hexdigit()))
 }
 
@@ -209,10 +209,7 @@ fn apply(a: &mut Args, name: &str, val: Option<String>) -> Result<(), String> {
         "dmesg" => a.kernel = true,
         "grep" => a.grep = Some(v()),
         "case-sensitive" => {
-            a.case_sensitive = Some(match val.as_deref() {
-                None | Some("1") | Some("yes") | Some("true") | Some("on") => true,
-                _ => false,
-            })
+            a.case_sensitive = Some(matches!(val.as_deref(), None | Some("1") | Some("yes") | Some("true") | Some("on")))
         }
         "cursor" => a.cursor = Some(v()),
         "after-cursor" => a.after_cursor = Some(v()),
@@ -449,7 +446,7 @@ fn priority_range(s: &str) -> Result<(u8, u8), String> {
 
 fn normalize_unit(u: &str) -> String {
     let has_glob = u.contains('*') || u.contains('?') || u.contains('[');
-    if has_glob || u.rsplit_once('.').map_or(false, |(_, ext)| ["service", "socket", "target", "timer", "mount", "path", "scope", "slice", "swap", "device", "automount"].contains(&ext)) {
+    if has_glob || u.rsplit_once('.').is_some_and(|(_, ext)| ["service", "socket", "target", "timer", "mount", "path", "scope", "slice", "swap", "device", "automount"].contains(&ext)) {
         u.to_string()
     } else {
         format!("{}.service", u)
@@ -808,7 +805,7 @@ fn run(a: Args) -> io::Result<()> {
             .collect();
         let w0 = rows.iter().map(|r| r.0.len()).max().unwrap_or(3).max(3);
         let w2 = rows.iter().map(|r| r.2.len()).max().unwrap_or(11).max(11);
-        println!("{:>w0$} {:<32} {:<w2$} {}", "IDX", "BOOT ID", "FIRST ENTRY", "LAST ENTRY", w0 = w0, w2 = w2);
+        println!("{:>w0$} {:<32} {:<w2$} LAST ENTRY", "IDX", "BOOT ID", "FIRST ENTRY", w0 = w0, w2 = w2);
         for r in rows {
             println!("{:>w0$} {:<32} {:<w2$} {}", r.0, r.1, r.2, r.3, w0 = w0, w2 = w2);
         }
@@ -881,7 +878,7 @@ fn run(a: Args) -> io::Result<()> {
     }
     if !a.units.is_empty() {
         groups.push(unit_conjs(&mut j, &a.units, false));
-        if groups.last().map_or(false, |g| g.is_empty()) {
+        if groups.last().is_some_and(|g| g.is_empty()) {
             // 单元不存在：保证没有匹配而不是匹配所有
             let mut c = Conj::default();
             c.add("_SYSTEMD_UNIT", b"\x00no-such-unit");
@@ -932,7 +929,7 @@ fn run(a: Args) -> io::Result<()> {
     let oo = OutOpts {
         mode,
         utc: a.utc,
-        color: a.color.unwrap_or(tty && std::env::var_os("NO_COLOR").is_none() && std::env::var("TERM").map_or(false, |t| t != "dumb")),
+        color: a.color.unwrap_or(tty && std::env::var_os("NO_COLOR").is_none() && std::env::var("TERM").is_ok_and(|t| t != "dumb")),
         all: a.all,
         no_hostname: a.no_hostname,
         fields: a.output_fields.as_ref().map(|s| s.split(',').map(|x| x.trim().to_string()).collect::<BTreeSet<_>>()),
@@ -1017,7 +1014,7 @@ fn run(a: Args) -> io::Result<()> {
         }
         let after_pos = j.positions();
         let mut collected: Vec<OwnedEntry> = Vec::new();
-        while n_lines.map_or(true, |n| collected.len() < n) {
+        while n_lines.is_none_or(|n| collected.len() < n) {
             match j.previous_entry() {
                 Some(e) => collected.push(e),
                 None => break,
@@ -1037,7 +1034,7 @@ fn run(a: Args) -> io::Result<()> {
             die(&e);
         }
         let mut count = 0usize;
-        while n_lines.map_or(true, |n| count < n) {
+        while n_lines.is_none_or(|n| count < n) {
             match j.next_entry() {
                 Some(e) => {
                     emit!(e);
